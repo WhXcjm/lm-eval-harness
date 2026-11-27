@@ -1,9 +1,10 @@
-"""Independent Hugging Face backend for d-OPD response-aligned decoding.
+"""Independent Hugging Face backend for d-OPD block decoding.
 
 This module intentionally does not inherit from or call the hybrid
-``hf-diffusion`` evaluator.  d-OPD uses JetEngine-style start-aligned prompt
-blocks, all-MASK response blocks, a fixed denoising budget per block, and a
-full-visible SAVING forward for every completed response block.
+``hf-diffusion`` evaluator. It uses start-aligned prompt blocks, a fixed
+denoising budget per block, and a full-visible SAVING forward for every
+completed block. Response alignment starts with an all-MASK block. Prompt
+alignment starts with any prompt tail and fills the remaining slots.
 """
 
 from __future__ import annotations
@@ -46,13 +47,14 @@ def _crop_cache(cache: Any, length: int) -> None:
 
 @register_model("hf-dopd")
 class HFDOPDLM(HFLM):
-    """Evaluate a d-OPD checkpoint with its own response-aligned decoder."""
+    """Evaluate a d-OPD checkpoint with its own block decoder."""
 
     def __init__(
         self,
         *args,
         mask_token_id: int | str | None = None,
         block_length: int | str = 4,
+        block_alignment: str = "response",
         denoising_steps_per_block: int | str = 4,
         diffusion_temperature: float | str = 1.0,
         top_k: int | str = 1,
@@ -67,12 +69,14 @@ class HFDOPDLM(HFLM):
             )
         self._requested_mask_token_id = _as_optional_int(mask_token_id)
         self.block_length = int(block_length)
+        self.block_alignment = block_alignment
         self.denoising_steps_per_block = int(denoising_steps_per_block)
         self.diffusion_temperature = float(diffusion_temperature)
         self.top_k = int(top_k)
         self.top_p = float(top_p)
         self.seed = int(seed)
         self._generation_calls = 0
+        self.last_decode_trace: dict[str, Any] | None = None
         self._perf_metrics = self._new_perf_metrics()
         self._metrics_dir = os.environ.get("HF_DOPD_METRICS_DIR")
 
@@ -110,10 +114,11 @@ class HFDOPDLM(HFLM):
             atexit.register(self._write_perf_metrics)
 
         eval_logger.info(
-            "Initialized hf-dopd: mask_token_id=%d, block_length=%d, "
+            "Initialized hf-dopd: mask_token_id=%d, block_length=%d, alignment=%s, "
             "denoising_steps_per_block=%d, temperature=%.4f, top_k=%d, top_p=%.4f",
             self.mask_token_id,
             self.block_length,
+            self.block_alignment,
             self.denoising_steps_per_block,
             self.diffusion_temperature,
             self.top_k,
@@ -129,6 +134,8 @@ class HFDOPDLM(HFLM):
             self._config.mask_token_id = self._requested_mask_token_id
 
     def _validate_dopd_args(self) -> None:
+        if self.block_alignment not in {"response", "prompt"}:
+            raise ValueError("block_alignment must be 'response' or 'prompt'.")
         if self.block_length <= 0:
             raise ValueError("block_length must be positive.")
         if self.denoising_steps_per_block <= 0:
@@ -259,7 +266,8 @@ class HFDOPDLM(HFLM):
                 "rank": int(self.rank),
                 "world_size": int(self.world_size),
                 "settings": {
-                    "decoder": "dopd-response-aligned",
+                    "decoder": f"dopd-{self.block_alignment}-aligned",
+                    "block_alignment": self.block_alignment,
                     "block_length": self.block_length,
                     "denoising_steps_per_block": self.denoising_steps_per_block,
                     "diffusion_temperature": self.diffusion_temperature,
@@ -348,55 +356,82 @@ class HFDOPDLM(HFLM):
         max_new_tokens: int,
         temperature: float,
     ) -> torch.Tensor:
-        if prompt_ids.shape[0] != 1:
+        """Generate one response and retain the final committed block before EOS cropping."""
+        self.last_decode_trace = None
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
             raise ValueError("_generate_one expects exactly one prompt.")
         if max_new_tokens <= 0:
+            self.last_decode_trace = {
+                "raw_response_ids": [],
+                "first_eos_at": None,
+                "stop_reason": "length",
+                "prefill_tokens": 0,
+                "first_block_known_tokens": 0,
+                "prefill_forwards": 0,
+                "denoise_forwards": 0,
+                "saving_forwards": 0,
+                "eos_block_response_tokens_after_eos": 0,
+            }
             return prompt_ids
 
         model = self.model
         prompt_length = prompt_ids.shape[1]
-        prompt_positions = torch.arange(prompt_length, device=prompt_ids.device)
-        prompt_mask = self._prompt_block_attention_mask(
-            prompt_length, prompt_ids.device
+        prompt_tail_length = (
+            prompt_length % self.block_length if self.block_alignment == "prompt" else 0
         )
-        with self._autocast_context():
-            self._increment_forward_count("prefill")
-            prefill = model(
-                input_ids=prompt_ids,
-                attention_mask=self._attention_mask_mapping(prompt_mask),
-                position_ids=prompt_positions.unsqueeze(0),
-                cache_position=prompt_positions,
-                use_cache=True,
-                return_dict=True,
+        prefill_length = prompt_length - prompt_tail_length
+        past_key_values = None
+        if prefill_length:
+            prompt_positions = torch.arange(prefill_length, device=prompt_ids.device)
+            prompt_mask = self._prompt_block_attention_mask(
+                prefill_length, prompt_ids.device
             )
-        past_key_values = prefill.past_key_values
-        output_ids = prompt_ids.clone()
+            with self._autocast_context():
+                self._increment_forward_count("prefill")
+                prefill = model(
+                    input_ids=prompt_ids[:, :prefill_length],
+                    attention_mask=self._attention_mask_mapping(prompt_mask),
+                    position_ids=prompt_positions.unsqueeze(0),
+                    cache_position=prompt_positions,
+                    use_cache=True,
+                    return_dict=True,
+                )
+            past_key_values = prefill.past_key_values
+
+        response_blocks: list[torch.Tensor] = []
         generated = 0
         block_steps: list[int] = []
         block_allocated_steps: list[int] = []
-        generated_output = None
+        first_eos_at = None
+        eos_token_id = self.tokenizer.eos_token_id
 
         self._metrics_synchronize()
         decode_start = time.perf_counter()
-        num_blocks = (max_new_tokens + self.block_length - 1) // self.block_length
-        for block_index in range(num_blocks):
-            current_length = min(self.block_length, max_new_tokens - generated)
+        while generated < max_new_tokens:
+            fixed_length = prompt_tail_length if generated == 0 else 0
+            new_tokens = min(self.block_length - fixed_length, max_new_tokens - generated)
+            current_length = fixed_length + new_tokens
             block = torch.full(
                 (1, current_length),
                 self.mask_token_id,
                 dtype=prompt_ids.dtype,
                 device=prompt_ids.device,
             )
-            mutable = block.eq(self.mask_token_id)
-            cache_length = past_key_values.get_seq_length()
+            if fixed_length:
+                block[:, :fixed_length] = prompt_ids[:, prefill_length:]
+            response_block = block[:, fixed_length:]
+            mutable = torch.ones_like(response_block, dtype=torch.bool)
+            cache_length = (
+                past_key_values.get_seq_length() if past_key_values is not None else 0
+            )
             position_ids = torch.arange(
                 cache_length,
                 cache_length + current_length,
                 device=prompt_ids.device,
             ).unsqueeze(0)
             cache_position = position_ids[0]
-            allocated_steps = min(self.denoising_steps_per_block, current_length)
-            schedule = self._transfer_schedule(current_length, allocated_steps)
+            allocated_steps = min(self.denoising_steps_per_block, new_tokens)
+            schedule = self._transfer_schedule(new_tokens, allocated_steps)
             actual_steps = 0
 
             for quota in schedule:
@@ -419,10 +454,12 @@ class HFDOPDLM(HFLM):
                     )
                 past_key_values = denoise.past_key_values
                 _crop_cache(past_key_values, cache_length)
-                confidence, proposed = self._sample(denoise.logits, temperature)
+                confidence, proposed = self._sample(
+                    denoise.logits[:, fixed_length:], temperature
+                )
                 confidence = confidence.masked_fill(~mutable, -torch.inf)
                 updates = self._select_updates(confidence, mutable, quota)
-                block[updates] = proposed[updates]
+                response_block[updates] = proposed[updates]
                 mutable &= ~updates
                 actual_steps += 1
 
@@ -430,25 +467,21 @@ class HFDOPDLM(HFLM):
             block_allocated_steps.append(allocated_steps)
             if mutable.any():
                 raise RuntimeError(
-                    f"d-OPD block {block_index} still contains mask tokens after "
+                    f"d-OPD block {len(block_steps) - 1} still contains mask tokens after "
                     f"{allocated_steps} steps."
                 )
 
-            output_ids = torch.cat([output_ids, block], dim=1)
-            generated += current_length
-            eos_end = None
-            eos_token_id = self.tokenizer.eos_token_id
+            response_blocks.append(response_block)
             if eos_token_id is not None:
                 eos_positions = torch.nonzero(
-                    output_ids[0, prompt_length:].eq(eos_token_id), as_tuple=False
+                    response_block[0].eq(eos_token_id), as_tuple=False
                 ).flatten()
                 if eos_positions.numel() > 0:
-                    eos_end = prompt_length + int(eos_positions[0].item()) + 1
-                    generated_output = output_ids[:, :eos_end]
+                    first_eos_at = generated + int(eos_positions[0].item())
+            generated += new_tokens
 
-            # JetEngine's inference state machine schedules every completed
-            # block once in SAVING, including the final or EOS block.  The
-            # completed block remains full-visible while its KV is materialized.
+            # The completed block remains full-visible while its KV is saved.
+            # Count the final block's saving forward in both alignment modes.
             with self._autocast_context():
                 self._increment_forward_count("saving")
                 saving = model(
@@ -465,19 +498,33 @@ class HFDOPDLM(HFLM):
                     return_dict=True,
                 )
             past_key_values = saving.past_key_values
-            if eos_end is not None:
+            if first_eos_at is not None:
                 break
 
-        if generated_output is None:
-            generated_output = output_ids
+        raw_response = torch.cat(response_blocks, dim=1)
+        response = (
+            raw_response if first_eos_at is None else raw_response[:, : first_eos_at + 1]
+        )
+        generated_output = torch.cat([prompt_ids, response], dim=1)
         self._metrics_synchronize()
         decode_seconds = time.perf_counter() - decode_start
         self._record_generation_metrics(
-            generated_tokens=generated_output.shape[1] - prompt_length,
+            generated_tokens=response.shape[1],
             decode_seconds=decode_seconds,
             block_steps=block_steps,
             block_allocated_steps=block_allocated_steps,
         )
+        self.last_decode_trace = {
+            "raw_response_ids": raw_response[0].tolist(),
+            "first_eos_at": first_eos_at,
+            "stop_reason": "length" if first_eos_at is None else "eos",
+            "prefill_tokens": prefill_length,
+            "first_block_known_tokens": prompt_tail_length,
+            "prefill_forwards": int(prefill_length > 0),
+            "denoise_forwards": sum(block_steps),
+            "saving_forwards": len(block_steps),
+            "eos_block_response_tokens_after_eos": generated - response.shape[1],
+        }
         return generated_output
 
     def _model_generate(
