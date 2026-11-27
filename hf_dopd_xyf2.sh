@@ -135,6 +135,7 @@ MAX_TASK_ATTEMPTS="${MAX_TASK_ATTEMPTS:-3}"
 # d-OPD keeps its trained block schedule. Sampling follows the hf-diffusion
 # comparison run: deterministic argmax with top-p 1 and no top-k filtering.
 BLOCK_LENGTH=4
+BLOCK_ALIGNMENT="${BLOCK_ALIGNMENT:-response}"
 DENOISING_STEPS_PER_BLOCK=4
 MASK_TOKEN_ID=151669
 DIFFUSION_TEMPERATURE=0.0
@@ -142,6 +143,11 @@ TOP_K=0
 TOP_P=1.0
 # hf_diffusion_xyf2.sh leaves max_gen_toks at lm-eval's default of 256.
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-256}"
+
+if [[ "${BLOCK_ALIGNMENT}" != response && "${BLOCK_ALIGNMENT}" != prompt ]]; then
+  echo "BLOCK_ALIGNMENT 需设为 response 或 prompt。" >&2
+  exit 2
+fi
 
 if [[ ! -d "${DCP_MODEL_PATH}" || ! -f "${DCP_MODEL_PATH}/.metadata" ]]; then
   echo "无效的 d-OPD DCP checkpoint: ${DCP_MODEL_PATH}" >&2
@@ -196,6 +202,9 @@ if [[ -n "${LIMIT}" ]]; then
 fi
 
 MODEL_ARGS="pretrained=${HF_MODEL_PATH},tokenizer=${HF_MODEL_PATH},local_files_only=True,trust_remote_code=True,dtype=bfloat16,block_length=${BLOCK_LENGTH},denoising_steps_per_block=${DENOISING_STEPS_PER_BLOCK},diffusion_temperature=${DIFFUSION_TEMPERATURE},top_k=${TOP_K},top_p=${TOP_P},mask_token_id=${MASK_TOKEN_ID},seed=${SEED}"
+if [[ "${BLOCK_ALIGNMENT}" == prompt ]]; then
+  MODEL_ARGS+=",block_alignment=prompt"
+fi
 if [[ -z "${MODEL_DEVICE}" && "${NUM_DEVICES}" == "1" ]]; then
   MODEL_DEVICE="npu:0"
 fi
@@ -315,7 +324,7 @@ run_task() {
   echo "Few-shot      : ${fewshot}"
   echo "Checkpoint    : ${DCP_MODEL_PATH}"
   echo "Block/steps   : ${BLOCK_LENGTH}/${DENOISING_STEPS_PER_BLOCK}"
-  echo "起始状态      : response-aligned 全 MASK block"
+  echo "块边界        : ${BLOCK_ALIGNMENT}"
   echo "重掩码        : low_confidence_static"
   echo "采样          : temperature=${DIFFUSION_TEMPERATURE}, top-p=${TOP_P}, top-k=${TOP_K},do_sample=false"
   echo "Prompt        : gsm8k 5-shot，Qwen3 Chat Template，多轮 user/assistant few-shot"

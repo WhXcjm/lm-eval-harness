@@ -78,8 +78,9 @@ def test_dopd_uses_all_mask_blocks_and_its_own_forward_schedule():
     lm, model = _tiny_dopd_lm()
     prompt = torch.tensor([[1, 4, 5]])
 
-    output = lm._generate_one(prompt, max_new_tokens=4, temperature=1.0)
+    output = lm._generate_one(prompt, max_new_tokens=4, temperature=1.0, record_trace=False)
 
+    assert lm.last_decode_trace is None
     assert output.shape == (1, 7)
     assert not output[:, prompt.shape[1] :].eq(lm.mask_token_id).any()
     assert lm._perf_metrics["forward_counts"] == {
@@ -104,7 +105,7 @@ def test_prompt_alignment_keeps_known_tail_and_writes_it_once():
         torch.full(logits.shape[:2], 8, dtype=torch.long),
     )
 
-    output = lm._generate_one(prompt, max_new_tokens=3, temperature=0.0)
+    output = lm._generate_one(prompt, max_new_tokens=3, temperature=0.0, record_trace=True)
 
     assert output.tolist() == [[1, 4, 5, 6, 2, 7, 8, 8, 8]]
     assert model.recorded_blocks[0] == ([1, 4, 5, 6], [0, 1, 2, 3], 0)
@@ -131,7 +132,7 @@ def test_prompt_alignment_handles_empty_prefill_and_records_eos_block():
         torch.tensor([[2, 8]]),
     )
 
-    output = lm._generate_one(prompt, max_new_tokens=5, temperature=0.0)
+    output = lm._generate_one(prompt, max_new_tokens=5, temperature=0.0, record_trace=True)
 
     assert output.tolist() == [[1, 4, 2]]
     assert model.recorded_blocks[0] == ([1, 4, 3, 3], [0, 1, 2, 3], 0)

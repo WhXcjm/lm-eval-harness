@@ -355,23 +355,26 @@ class HFDOPDLM(HFLM):
         prompt_ids: torch.Tensor,
         max_new_tokens: int,
         temperature: float,
+        *,
+        record_trace: bool = True,
     ) -> torch.Tensor:
-        """Generate one response and retain the final committed block before EOS cropping."""
+        """Generate one response, optionally recording the final block before EOS cropping."""
         self.last_decode_trace = None
         if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
             raise ValueError("_generate_one expects exactly one prompt.")
         if max_new_tokens <= 0:
-            self.last_decode_trace = {
-                "raw_response_ids": [],
-                "first_eos_at": None,
-                "stop_reason": "length",
-                "prefill_tokens": 0,
-                "first_block_known_tokens": 0,
-                "prefill_forwards": 0,
-                "denoise_forwards": 0,
-                "saving_forwards": 0,
-                "eos_block_response_tokens_after_eos": 0,
-            }
+            if record_trace:
+                self.last_decode_trace = {
+                    "raw_response_ids": [],
+                    "first_eos_at": None,
+                    "stop_reason": "length",
+                    "prefill_tokens": 0,
+                    "first_block_known_tokens": 0,
+                    "prefill_forwards": 0,
+                    "denoise_forwards": 0,
+                    "saving_forwards": 0,
+                    "eos_block_response_tokens_after_eos": 0,
+                }
             return prompt_ids
 
         model = self.model
@@ -514,17 +517,18 @@ class HFDOPDLM(HFLM):
             block_steps=block_steps,
             block_allocated_steps=block_allocated_steps,
         )
-        self.last_decode_trace = {
-            "raw_response_ids": raw_response[0].tolist(),
-            "first_eos_at": first_eos_at,
-            "stop_reason": "length" if first_eos_at is None else "eos",
-            "prefill_tokens": prefill_length,
-            "first_block_known_tokens": prompt_tail_length,
-            "prefill_forwards": int(prefill_length > 0),
-            "denoise_forwards": sum(block_steps),
-            "saving_forwards": len(block_steps),
-            "eos_block_response_tokens_after_eos": generated - response.shape[1],
-        }
+        if record_trace:
+            self.last_decode_trace = {
+                "raw_response_ids": raw_response[0].tolist(),
+                "first_eos_at": first_eos_at,
+                "stop_reason": "length" if first_eos_at is None else "eos",
+                "prefill_tokens": prefill_length,
+                "first_block_known_tokens": prompt_tail_length,
+                "prefill_forwards": int(prefill_length > 0),
+                "denoise_forwards": sum(block_steps),
+                "saving_forwards": len(block_steps),
+                "eos_block_response_tokens_after_eos": generated - response.shape[1],
+            }
         return generated_output
 
     def _model_generate(
@@ -553,7 +557,7 @@ class HFDOPDLM(HFLM):
                 prompt = context[row_index : row_index + 1][
                     :, attention_mask[row_index].bool()
                 ]
-            generated = self._generate_one(prompt, max_new_tokens, temperature)
+            generated = self._generate_one(prompt, max_new_tokens, temperature, record_trace=False)
             continuation = generated[:, prompt.shape[1] :]
             rows.append(
                 torch.cat([context[row_index : row_index + 1], continuation], dim=1)
